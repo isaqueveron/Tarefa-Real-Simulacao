@@ -14,25 +14,25 @@ class PIDController:
             return 0.0
 
         erro = setpoint - measured_value
-        
+
         # --- Termo Proporcional ---
         P = self.kp * erro
-        
+
         # --- Termo Derivativo ---
         D = self.kd * (erro - self.erro_ant) / dt
-        
+
         saida_sem_I = P + (self.ki * self.erro_int) + D
-        
+
         if self.out_min < saida_sem_I < self.out_max:
-            self.erro_int += erro * dt # Integração numérica pelo método Retangular (Euler)
-            
+            self.erro_int += erro * dt  # Integracao numerica pelo metodo Retangular (Euler)
+
         # --- Termo Integral Final ---
         I = self.ki * self.erro_int
-        
-        # Saída final saturada
+
+        # Saida final saturada
         output = P + I + D
         output_clipped = max(self.out_min, min(output, self.out_max))
-        
+
         self.erro_ant = erro
         return output_clipped
 
@@ -42,33 +42,27 @@ class PIDController:
 
 class CompensadorFeedforward:
     def __init__(self, ganho, tau_zero, tau_polo, passo_simulacao):
-        """
-        Implementa C(s) = K * (tau_zero * s + 1) / (tau_polo * s + 1)
-        discretizado pelo método de Tustin.
-        """
         Ts = passo_simulacao
         den = 2.0 * tau_polo + Ts
-        
-        # Coeficientes da equação de diferenças
+
+        # Coeficientes da equacao de diferencas
         self.a1 = (2.0 * tau_polo - Ts) / den
         self.b0 = ganho * (2.0 * tau_zero + Ts) / den
         self.b1 = ganho * (Ts - 2.0 * tau_zero) / den
-        
+
         self.u_ant = 0.0
         self.y_ant = 0.0
 
     def compute(self, u, active=True):
         if not active:
             return 0.0
-            
-        # Calcula a saída via equação de diferenças
+
         y = self.a1 * self.y_ant + self.b0 * u + self.b1 * self.u_ant
-        
-        # Atualiza os estados (memória) para a próxima iteração
+
         self.u_ant = u
         self.y_ant = y
         return y
-        
+
     def reset(self):
         self.u_ant = 0.0
         self.y_ant = 0.0

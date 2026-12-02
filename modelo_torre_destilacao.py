@@ -7,8 +7,12 @@ class ColunaDestilacao:
     estrutura da classe TurbinaVirtual: parametros privados, getters,
     funcoes de derivada e integracao por Runge-Kutta de 4a ordem.
 
-    Estados : xD, xB, L, V
-    Entradas: uL, uV (valvulas), zF, dL, dV (perturbacoes)
+    Inclui opcionalmente os estados continuos dos controladores por
+    Modelo Interno (C_D, C_B) e dos pre-filtros de referencia (F_D, F_B),
+    integrados diretamente pelo mesmo RK4 da planta.
+
+    Estados planta : xD, xB, L, V
+    Entradas       : uL, uV (valvulas), zF, dL, dV (perturbacoes)
     Tempo em minutos, vazoes em kmol/min.
     """
 
@@ -56,7 +60,7 @@ class ColunaDestilacao:
         self._abertura_minima = abertura_minima
         self._abertura_maxima = abertura_maxima
 
-        # Estados
+        # Estados da planta
         if partir_do_equilibrio:
             eq = self.calcular_ponto_equilibrio(abertura_inicial_refluxo,
                                                 abertura_inicial_vapor,
@@ -71,6 +75,24 @@ class ColunaDestilacao:
             self._vazao_refluxo = refluxo_inicial
             self._vazao_vapor = vapor_inicial
 
+        # Parametros e estados continuos do Modelo Interno + Pre-filtros
+        self._mi_ativo = False
+        self._usar_prefiltro = False
+        self._mi_w0 = 0.2
+        self._mi_kD = 0.0
+        self._mi_bD = np.zeros(3)   # [b1, b2, b3] de N_D(s) = s^3 + b1 s^2 + b2 s + b3
+        self._mi_kB = 0.0
+        self._mi_bB = np.zeros(3)   # [b1, b2, b3] de N_B(s) = s^3 + b1 s^2 + b2 s + b3
+        self._mi_lim_L = 0.3
+        self._mi_lim_V = 0.3
+        self._xD_nominal = 0.90
+        self._xB_nominal = 0.10
+
+        self._estados_mi_D = np.zeros(3)
+        self._estados_mi_B = np.zeros(3)
+        self._estados_pf_D = np.zeros(3)
+        self._estados_pf_B = np.zeros(3)
+
         # Sinais auxiliares (saidas)
         self._abertura_refluxo = abertura_inicial_refluxo
         self._abertura_vapor = abertura_inicial_vapor
@@ -84,6 +106,85 @@ class ColunaDestilacao:
         self._erro_balanco_componente = 0.0
 
         self._atualizar_saidas(composicao_alimentacao_inicial)
+
+    # ------------------------------------------------- configuracao Modelo Interno
+    def configurar_modelo_interno(self,
+                                  ganho_xD, num_xD,
+                                  ganho_xB, num_xB,
+                                  w0=0.2,
+                                  limite_L=0.3, limite_V=0.3,
+                                  usar_prefiltro=True,
+                                  xD_nominal=0.90, xB_nominal=0.10):
+        """Configura os controladores continuos com modelo interno e pre-filtros."""
+        num_xD = np.asarray(num_xD, float) / num_xD[0]
+        num_xB = np.asarray(num_xB, float) / num_xB[0]
+
+        self._mi_ativo = True
+        self._usar_prefiltro = bool(usar_prefiltro)
+        self._mi_w0 = float(w0)
+        self._mi_kD = float(ganho_xD)
+        self._mi_bD = num_xD[1:4].copy()
+        self._mi_kB = float(ganho_xB)
+        self._mi_bB = num_xB[1:4].copy()
+        self._mi_lim_L = float(limite_L)
+        self._mi_lim_V = float(limite_V)
+        self._xD_nominal = float(xD_nominal)
+        self._xB_nominal = float(xB_nominal)
+
+        self._estados_mi_D = np.zeros(3)
+        self._estados_mi_B = np.zeros(3)
+        self._estados_pf_D = np.zeros(3)
+        self._estados_pf_B = np.zeros(3)
+
+    def _avaliar_bloco_mi(self, ref, medido, ref_nom, k, b, xc, xf, lim):
+        """
+        Calcula a saida saturada e as derivadas continuas de um canal
+        (pre-filtro + controlador com modelo interno) em um instante t.
+        """
+        b1, b2, b3 = b
+        w0 = self._mi_w0
+
+        # Pre-filtro: F(s) = b3 / (s^3 + b1 s^2 + b2 s + b3)
+        if self._usar_prefiltro:
+            dxf = np.array([
+                xf[1],
+                xf[2],
+                -b3 * xf[0] - b2 * xf[1] - b1 * xf[2] + (ref - ref_nom),
+            ])
+            ref_filtrada = ref_nom + b3 * xf[0]
+        else:
+            dxf = np.zeros(3)
+            ref_filtrada = ref
+
+        # Controlador MI
+        erro = ref_filtrada - medido
+        u_unsat = k * (erro + b3 * xc[0] + (b2 - w0**2) * xc[1] + b1 * xc[2])
+
+        if abs(u_unsat) < lim:
+            dxc = np.array([
+                xc[1],
+                xc[2],
+                -(w0**2) * xc[1] + erro,
+            ])
+        else:
+            dxc = np.zeros(3)   # anti-windup: congela estados durante saturacao
+
+        u_sat = float(np.clip(u_unsat, -lim, lim))
+        return u_sat, dxc, dxf
+
+    def calcular_acao_modelo_interno(self, ref_xD, ref_xB):
+        """Retorna (dL, dV) atuais dos controladores continuos com modelo interno."""
+        if not self._mi_ativo:
+            return 0.0, 0.0
+        dL, _, _ = self._avaliar_bloco_mi(
+            ref_xD, self._composicao_destilado, self._xD_nominal,
+            self._mi_kD, self._mi_bD, self._estados_mi_D, self._estados_pf_D, self._mi_lim_L
+        )
+        dV, _, _ = self._avaliar_bloco_mi(
+            ref_xB, self._composicao_fundo, self._xB_nominal,
+            self._mi_kB, self._mi_bB, self._estados_mi_B, self._estados_pf_B, self._mi_lim_V
+        )
+        return dL, dV
 
     # ------------------------------------------------------------------ getters
     def get_composicao_destilado(self):     return self._composicao_destilado
@@ -146,14 +247,28 @@ class ColunaDestilacao:
         alvo = self._ganho_valvula_vapor * abertura_vapor**2 * np.sqrt(max(0.0, 1.0 + perturbacao_pressao_vapor))
         return (alvo - V) / self._tau_vapor                                  # Eq. (6)
 
-    def _derivadas(self, estado, uL, uV, zF, dL, dV):
-        xD, xB, L, V = estado
-        return np.array([
+    def _derivadas(self, estado, uL, uV, zF, dL, dV, ref_xD, ref_xB):
+        xD, xB, L, V = estado[:4]
+        der_planta = np.array([
             self.calcular_derivada_composicao_destilado(xD, xB, L, V),
             self.calcular_derivada_composicao_fundo(xD, xB, L, V, zF),
             self.calcular_derivada_vazao_refluxo(L, uL, dL),
             self.calcular_derivada_vazao_vapor(V, uV, dV),
         ])
+
+        if not self._mi_ativo:
+            return np.concatenate([der_planta, np.zeros(12)])
+
+        xcD, xcB = estado[4:7], estado[7:10]
+        xfD, xfB = estado[10:13], estado[13:16]
+
+        _, dxcD, dxfD = self._avaliar_bloco_mi(
+            ref_xD, xD, self._xD_nominal, self._mi_kD, self._mi_bD, xcD, xfD, self._mi_lim_L
+        )
+        _, dxcB, dxfB = self._avaliar_bloco_mi(
+            ref_xB, xB, self._xB_nominal, self._mi_kB, self._mi_bB, xcB, xfB, self._mi_lim_V
+        )
+        return np.concatenate([der_planta, dxcD, dxcB, dxfD, dxfB])
 
     # ---------------------------------------------------------- ponto de equilibrio
     def calcular_ponto_equilibrio(self, uL, uV, zF, dL=0.0, dV=0.0):
@@ -216,21 +331,35 @@ class ColunaDestilacao:
     def executar_passo_simulacao(self, abertura_refluxo, abertura_vapor, passo_tempo_segundos,
                                  composicao_alimentacao = 0.5,
                                  perturbacao_pressao_refluxo = 0.0,
-                                 perturbacao_pressao_vapor = 0.0):
+                                 perturbacao_pressao_vapor = 0.0,
+                                 ref_xD = None,
+                                 ref_xB = None):
         """
         Um passo de RK4 (nome do argumento de tempo mantido da classe original;
-        na coluna o tempo e em MINUTOS). Entradas mantidas constantes no passo.
+        na coluna o tempo e em MINUTOS). Integra simultaneamente a planta e os
+        estados continuos do Modelo Interno / Pre-filtros.
         """
         dt = passo_tempo_segundos
+        if ref_xD is None:
+            ref_xD = self._xD_nominal
+        if ref_xB is None:
+            ref_xB = self._xB_nominal
 
         uL = float(np.clip(abertura_refluxo, self._abertura_minima, self._abertura_maxima))
         uV = float(np.clip(abertura_vapor, self._abertura_minima, self._abertura_maxima))
         self._abertura_refluxo = uL
         self._abertura_vapor = uV
 
-        estado = np.array([self._composicao_destilado, self._composicao_fundo,
-                           self._vazao_refluxo, self._vazao_vapor])
-        args = (uL, uV, composicao_alimentacao, perturbacao_pressao_refluxo, perturbacao_pressao_vapor)
+        estado = np.concatenate([
+            [self._composicao_destilado, self._composicao_fundo,
+             self._vazao_refluxo, self._vazao_vapor],
+            self._estados_mi_D,
+            self._estados_mi_B,
+            self._estados_pf_D,
+            self._estados_pf_B,
+        ])
+        args = (uL, uV, composicao_alimentacao, perturbacao_pressao_refluxo,
+                perturbacao_pressao_vapor, ref_xD, ref_xB)
 
         k1 = dt * self._derivadas(estado, *args)
         k2 = dt * self._derivadas(estado + 0.5 * k1, *args)
@@ -244,6 +373,12 @@ class ColunaDestilacao:
         self._composicao_fundo = float(np.clip(estado[1], 0.0, 1.0))
         self._vazao_refluxo = max(0.0, float(estado[2]))
         self._vazao_vapor = max(0.0, float(estado[3]))
+
+        # Atualiza estados continuos do Modelo Interno e Pre-filtros
+        self._estados_mi_D = estado[4:7]
+        self._estados_mi_B = estado[7:10]
+        self._estados_pf_D = estado[10:13]
+        self._estados_pf_B = estado[13:16]
 
         self._atualizar_saidas(composicao_alimentacao)
 
